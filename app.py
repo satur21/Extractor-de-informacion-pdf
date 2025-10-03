@@ -1,14 +1,82 @@
-# app.py — Extractor PDF → Excel (multi-bloque, multi-columna) con Provincia/Comunidad
+# app.py — Extractor PDF → Excel (multi-bloque / multi-columna) con Provincia/Comunidad
+# Versión robusta: siempre renderiza UI y muestra errores dentro de la página.
 
-import io, re, textwrap, tempfile
+import os, io, re, textwrap, traceback, shutil
 from typing import List, Dict, Tuple, Optional
+
 import streamlit as st
 import pandas as pd
-import pdfplumber
-from pdf2image import convert_from_bytes
-import pytesseract
 
-# ---------------------- Mapeos CP/Provincia/Comunidad ----------------------
+# -------- UI básica siempre visible --------
+st.set_page_config(page_title="Extractor PDF → Excel", page_icon="📄", layout="wide")
+st.title("📄 Extractor de información desde PDFs → Excel")
+st.caption("Automático • Multi-columna • Detección de Provincia y Comunidad")
+
+# -------- Comprobaciones de entorno (se muestran en pantalla) --------
+def check_bin(name: str) -> bool:
+    return shutil.which(name) is not None
+
+def env_health() -> Dict[str, str]:
+    info = {}
+    try:
+        import pdfplumber
+        info["pdfplumber"] = pdfplumber.__version__
+    except Exception as e:
+        info["pdfplumber"] = f"❌ {e}"
+
+    try:
+        import pdf2image
+        info["pdf2image"] = pdf2image.__version__
+    except Exception as e:
+        info["pdf2image"] = f"❌ {e}"
+
+    try:
+        import pytesseract
+        info["pytesseract"] = pytesseract.get_tesseract_version().__str__()
+    except Exception as e:
+        info["pytesseract"] = f"❌ {e}"
+
+    info["bin:tesseract"] = "✅" if check_bin("tesseract") else "❌ no encontrado"
+    info["bin:pdftoppm"]  = "✅" if check_bin("pdftoppm") else "❌ no encontrado (poppler-utils)"
+
+    return info
+
+with st.expander("🧪 Comprobación de entorno (útil si algo no carga)"):
+    env = env_health()
+    cols = st.columns(5)
+    keys = list(env.keys())
+    for i,k in enumerate(keys):
+        cols[i % 5].markdown(f"**{k}**: {env[k]}")
+
+# ------------- Sidebar: controles -------------
+with st.sidebar:
+    st.header("Ajustes")
+    files = st.file_uploader("Sube uno o varios PDFs", type=["pdf"], accept_multiple_files=True)
+    auto_ocr = st.checkbox("Usar OCR si no hay texto digital", value=True)
+    ocr_lang = st.text_input("Idioma OCR (Tesseract)", value="spa")
+    run = st.button("▶️ Procesar")
+    st.markdown("---")
+    st.markdown("**Consejos si ves pantalla negra:**")
+    st.markdown("- Revisa arriba el panel *Comprobación de entorno*.")
+    st.markdown("- Verifica `packages.txt` ➜ `poppler-utils`, `tesseract-ocr`, `tesseract-ocr-spa`.")
+    st.markdown("- Verifica `requirements.txt` ➜ incluye `streamlit`, `pdfplumber`, `pdf2image`, `pytesseract`, `pandas`…")
+
+# =======================
+#  LÓGICA DE EXTRACCIÓN
+# =======================
+# (importamos aquí para poder capturar y mostrar errores en la UI)
+try:
+    import pdfplumber
+    from pdf2image import convert_from_bytes
+    import pytesseract
+except Exception as e:
+    st.error("No se pudieron cargar las dependencias. Revisa `requirements.txt` y `packages.txt`.")
+    st.exception(e)
+    st.stop()
+
+EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b')
+CP_RE    = re.compile(r'\b([0-5]\d{4})\b')
+
 cp_prefix_to_province = {
   '01':'Álava','02':'Albacete','03':'Alicante','04':'Almería','05':'Ávila','06':'Badajoz','07':'Illes Balears',
   '08':'Barcelona','09':'Burgos','10':'Cáceres','11':'Cádiz','12':'Castellón','13':'Ciudad Real','14':'Córdoba',
@@ -44,35 +112,59 @@ province_to_ccaa = {
   'Ceuta':'Ceuta','Melilla':'Melilla'
 }
 province_variants = {
-  'Álava': ['Álava','Alava','Araba'], 'Albacete': ['Albacete'],
-  'Alicante': ['Alicante','Alacant'], 'Almería': ['Almería','Almeria'],
-  'Ávila': ['Ávila','Avila'], 'Badajoz': ['Badajoz'],
-  'Illes Balears': ['Illes Balears','Baleares','Islas Baleares','Mallorca','Menorca','Eivissa','Ibiza','Formentera'],
-  'Barcelona': ['Barcelona','Barna'], 'Burgos': ['Burgos'],
-  'Cáceres': ['Cáceres','Caceres'], 'Cádiz': ['Cádiz','Cadiz'],
-  'Castellón': ['Castellón','Castello','Castelló'], 'Ciudad Real': ['Ciudad Real'],
-  'Córdoba': ['Córdoba','Cordoba'], 'A Coruña': ['A Coruña','Coruña','La Coruña'],
-  'Cuenca': ['Cuenca'], 'Girona': ['Girona','Gerona'], 'Granada': ['Granada'],
-  'Guadalajara': ['Guadalajara'], 'Gipuzkoa': ['Gipuzkoa','Guipúzcoa','Guipuzcoa'],
-  'Huelva': ['Huelva'], 'Huesca': ['Huesca'], 'Jaén': ['Jaén','Jaen'],
-  'León': ['León','Leon'], 'Lleida': ['Lleida','Lérida','Lerida'],
-  'La Rioja': ['La Rioja','Rioja'], 'Lugo': ['Lugo'], 'Madrid': ['Madrid'],
-  'Málaga': ['Málaga','Malaga'], 'Murcia': ['Murcia'],
-  'Navarra': ['Navarra','Nafarroa'], 'Ourense': ['Ourense','Orense'],
-  'Asturias': ['Asturias'], 'Palencia': ['Palencia'],
-  'Las Palmas': ['Las Palmas','Las Palmas de Gran Canaria','Gran Canaria'],
-  'Pontevedra': ['Pontevedra'], 'Salamanca': ['Salamanca'],
-  'Santa Cruz de Tenerife': ['Santa Cruz de Tenerife','Tenerife','La Palma','La Gomera','El Hierro'],
-  'Cantabria': ['Cantabria'], 'Segovia': ['Segovia'], 'Sevilla': ['Sevilla'],
-  'Soria': ['Soria'], 'Tarragona': ['Tarragona'], 'Teruel': ['Teruel'],
-  'Toledo': ['Toledo'], 'Valencia': ['Valencia','València'], 'Valladolid': ['Valladolid'],
-  'Bizkaia': ['Bizkaia','Vizcaya'], 'Zamora': ['Zamora'], 'Zaragoza': ['Zaragoza'],
-  'Ceuta': ['Ceuta'], 'Melilla': ['Melilla']
+    'Álava': ['Álava','Alava','Araba'],
+    'Albacete': ['Albacete'],
+    'Alicante': ['Alicante','Alacant'],
+    'Almería': ['Almería','Almeria'],
+    'Ávila': ['Ávila','Avila'],
+    'Badajoz': ['Badajoz'],
+    'Illes Balears': ['Illes Balears','Baleares','Islas Baleares','Mallorca','Menorca','Eivissa','Ibiza','Formentera'],
+    'Barcelona': ['Barcelona','Barna'],
+    'Burgos': ['Burgos'],
+    'Cáceres': ['Cáceres','Caceres'],
+    'Cádiz': ['Cádiz','Cadiz'],
+    'Castellón': ['Castellón','Castello','Castelló'],
+    'Ciudad Real': ['Ciudad Real'],
+    'Córdoba': ['Córdoba','Cordoba'],
+    'A Coruña': ['A Coruña','Coruña','La Coruña'],
+    'Cuenca': ['Cuenca'],
+    'Girona': ['Girona','Gerona'],
+    'Granada': ['Granada'],
+    'Guadalajara': ['Guadalajara'],
+    'Gipuzkoa': ['Gipuzkoa','Guipúzcoa','Guipuzcoa'],
+    'Huelva': ['Huelva'],
+    'Huesca': ['Huesca'],
+    'Jaén': ['Jaén','Jaen'],
+    'León': ['León','Leon'],
+    'Lleida': ['Lleida','Lérida','Lerida'],
+    'La Rioja': ['La Rioja','Rioja'],
+    'Lugo': ['Lugo'],
+    'Madrid': ['Madrid'],
+    'Málaga': ['Málaga','Malaga'],
+    'Murcia': ['Murcia'],
+    'Navarra': ['Navarra','Nafarroa'],
+    'Ourense': ['Ourense','Orense'],
+    'Asturias': ['Asturias'],
+    'Palencia': ['Palencia'],
+    'Las Palmas': ['Las Palmas','Las Palmas de Gran Canaria','Gran Canaria'],
+    'Pontevedra': ['Pontevedra'],
+    'Salamanca': ['Salamanca'],
+    'Santa Cruz de Tenerife': ['Santa Cruz de Tenerife','Tenerife','La Palma','La Gomera','El Hierro'],
+    'Cantabria': ['Cantabria'],
+    'Segovia': ['Segovia'],
+    'Sevilla': ['Sevilla'],
+    'Soria': ['Soria'],
+    'Tarragona': ['Tarragona'],
+    'Teruel': ['Teruel'],
+    'Toledo': ['Toledo'],
+    'Valencia': ['Valencia','València'],
+    'Valladolid': ['Valladolid'],
+    'Bizkaia': ['Bizkaia','Vizcaya'],
+    'Zamora': ['Zamora'],
+    'Zaragoza': ['Zaragoza'],
+    'Ceuta': ['Ceuta'],
+    'Melilla': ['Melilla']
 }
-
-# ---------------------- Utilidades de parsing ----------------------
-EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b')
-CP_RE = re.compile(r'\b([0-5]\d{4})\b')  # 01000–52999
 
 def clean_whitespace(s: str) -> str:
     s = s.replace('\u200b','').replace('\ufeff','')
@@ -83,7 +175,7 @@ def clean_whitespace(s: str) -> str:
 
 def is_allcaps_title(line: str) -> bool:
     raw = line.strip()
-    if len(raw) < 8: 
+    if len(raw) < 8:
         return False
     if raw.upper() in {'RUSTICOS','RÚSTICOS','RUSTICOS.'}:
         return False
@@ -97,7 +189,7 @@ def is_allcaps_title(line: str) -> bool:
     return upper_ratio > 0.85
 
 def likely_block_title(lines: List[str], idx: int) -> bool:
-    if not is_allcaps_title(lines[idx]): 
+    if not is_allcaps_title(lines[idx]):
         return False
     window = ' '.join(lines[idx+1: idx+5]).lower()
     return any(k in window for k in ('federado', 'inaugurado', 'dirección', 'direccion'))
@@ -136,7 +228,8 @@ def normalize_phone(raw: str) -> str:
     parts = [p.strip() for p in parts if p.strip()]
     def clean(p):
         p = re.sub(r'[^\d+]', '', p)
-        if p.startswith('0034'): p = '+' + p[2:]
+        if p.startswith('0034'):
+            p = '+' + p[2:]
         return p
     cleaned = [clean(p) for p in parts]
     cleaned = [c for c in cleaned if c]
@@ -145,7 +238,6 @@ def normalize_phone(raw: str) -> str:
 def get_name_from_block(block: str) -> str:
     return block.strip().splitlines()[0].strip().upper()
 
-# Patrones
 PAT_FED = [
     re.compile(r'Federado(?:\s+en)?\s*[: ]\s*([0-9]{4})', re.I),
     re.compile(r'Inaugurado(?:\s+en)?\s*[: ]\s*([0-9]{4})', re.I),
@@ -196,7 +288,6 @@ def comunidad_from_province(prov: Optional[str]) -> Optional[str]:
 def parse_block(block: str) -> Tuple[Dict, List[str]]:
     errors = []
     text = clean_whitespace(block)
-
     nombre = get_name_from_block(text)
     federado = extract_first_match(PAT_FED, text)
     if federado and not re.match(r'^(18|19|20)\d{2}$', federado): errors.append('Federado (año sospechoso)')
@@ -256,7 +347,6 @@ def parse_block(block: str) -> Tuple[Dict, List[str]]:
     if not rec['Provincia'] and not rec['Comunidad']: errors.append('Provincia/Comunidad no detectadas')
     return rec, errors
 
-# --------- Lectura PDF (multi-columna) + OCR fallback ---------
 def read_pdf_parts_multicol(pdf_bytes: bytes, split_cols=True) -> List[str]:
     parts = []
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -276,4 +366,89 @@ def read_pdf_parts_multicol(pdf_bytes: bytes, split_cols=True) -> List[str]:
     return parts
 
 def ocr_pdf_to_parts(pdf_bytes: bytes, lang='spa', dpi=300) -> List[str]:
-    images = conver
+    images = convert_from_bytes(pdf_bytes, dpi=dpi)  # requiere pdftoppm (poppler)
+    parts = []
+    for im in images:
+        txt = pytesseract.image_to_string(im, lang=lang)
+        parts.append(clean_whitespace(txt))
+    return parts
+
+def auto_text_parts(pdf_bytes: bytes, enable_ocr=True, lang='spa') -> Tuple[List[str], bool]:
+    parts = read_pdf_parts_multicol(pdf_bytes, split_cols=True)
+    total_len = sum(len(p) for p in parts)
+    if enable_ocr and total_len < 50:
+        parts = ocr_pdf_to_parts(pdf_bytes, lang=lang)
+        return parts, True
+    return parts, False
+
+# ============= Ejecución al pulsar botón =============
+if run and not files:
+    st.warning("Sube al menos un PDF.")
+elif run and files:
+    try:
+        all_records, error_rows = [], []
+        total_parts = total_blocks = parsed_ok = 0
+        progress = st.progress(0)
+        step = 0
+        total_steps = len(files)
+
+        for f in files:
+            pdf_bytes = f.read()
+            parts, used_ocr = auto_text_parts(pdf_bytes, enable_ocr=auto_ocr, lang=ocr_lang)
+            total_parts += len(parts)
+            st.write(f"**{f.name}** — partes (páginas*columnas): {len(parts)} • OCR: {'sí' if used_ocr else 'no'}")
+
+            for part_idx, text in enumerate(parts, start=1):
+                blocks = split_blocks_by_titles(text)
+                total_blocks += len(blocks)
+                for bi, blk in enumerate(blocks, start=1):
+                    rec, errs = parse_block(blk)
+                    rec['Archivo'] = f.name
+                    rec['Parte'] = part_idx
+                    rec['#Bloque'] = bi
+                    all_records.append(rec)
+                    if errs:
+                        error_rows.append({**rec, 'Errores': '; '.join(errs)})
+                    else:
+                        parsed_ok += 1
+
+            step += 1
+            progress.progress(int(step / max(total_steps,1) * 100))
+
+        cols = [
+            'Nombre','Federado','Dirección','CódigoPostal','Provincia','Comunidad',
+            'Teléfono','Fax','Email','Presidente','Gerente',
+            'Archivo','Parte','#Bloque','Fuente_cruda_preview'
+        ]
+        df = pd.DataFrame(all_records, columns=cols)
+        df_err = pd.DataFrame(error_rows) if error_rows else pd.DataFrame(columns=cols+['Errores'])
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("PDFs", len(files))
+        c2.metric("Partes (pág*col)", total_parts)
+        c3.metric("Bloques detectados", total_blocks)
+        c4.metric("Bloques OK", parsed_ok)
+
+        tabs = st.tabs(["Tabla limpia", "Errores", "Debug"])
+        with tabs[0]:
+            st.dataframe(df, use_container_width=True, hide_index=True)
+        with tabs[1]:
+            st.dataframe(df_err, use_container_width=True, hide_index=True)
+        with tabs[2]:
+            st.write("Vista previa de texto crudo del primer registro:")
+            if len(df) > 0:
+                st.code(df.loc[0, 'Fuente_cruda_preview'] or "", language="text")
+            else:
+                st.info("Sin registros para mostrar.")
+
+        from io import BytesIO
+        output = BytesIO()
+        with pd.ExcelWriter(output, engine='openpyxl') as writer:
+            df.to_excel(writer, index=False, sheet_name='Datos')
+            df_err.to_excel(writer, index=False, sheet_name='Errores')
+        st.download_button("💾 Descargar Excel", data=output.getvalue(),
+                           file_name="clubs_export.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    except Exception as e:
+        st.error("⚠️ Ocurrió un error procesando los PDFs. Revísalo abajo y los paquetes del entorno.")
+        st.exception(e)
